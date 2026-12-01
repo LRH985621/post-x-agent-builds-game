@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Goblin Coin Catch</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #0b1026; height: 100%; overflow: hidden; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; background: #0b1026; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1920" height="1080"></canvas></div>
+<script>
+"use strict";
+/* Goblin Coin Catch — a tiny browser game.
+   Arrow keys (Left / Right) move the goblin. Catch falling coins (+10),
+   dodge the bombs (-15). 30 seconds on the clock. Highest score wins.
+   Deterministic mode for recording: open with ?frame=N and the game
+   renders the exact state at frame N (30 frames per second) with no
+   animation loop, so every screenshot is reproducible. */
+
+const W = 1920, H = 1080;
+const FPS = 30, GAME_LEN = 30 * FPS;      // 30 seconds
+const GROUND_Y = 960;                      // top of the ground
+const GOBLIN_Y = 905;                      // goblin feet baseline
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+/* ---- tiny seeded RNG (mulberry32) so every run plays the same ---- */
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/* ---- static scenery, seeded once so stars never move ---- */
+const skyRng = mulberry32(20261201);
+const stars = [];
+for (let i = 0; i < 130; i++) {
+  stars.push({ x: skyRng() * W, y: skyRng() * 620, r: 0.8 + skyRng() * 2.0, tw: skyRng() * 6.28 });
+}
+const bushes = [];
+for (let i = 0; i < 9; i++) {
+  bushes.push({ x: 40 + i * 215 + skyRng() * 60, r: 46 + skyRng() * 40 });
+}
+
+/* ---- the one prompt this game was built from ---- */
+const PROMPT = "Build a tiny browser game: a goblin catches falling coins with the arrow keys, 30 seconds on the clock, score on screen.";
+
+/* ---- game state ---- */
+function freshState() {
+  return {
+    frame: 0,
+    goblinX: W / 2,
+    goblinDir: 1,          // 1 facing right, -1 facing left
+    goblinLean: 0,         // tilt while running
+    keys: { left: false, right: false },
+    coins: [],             // {x, y, vy, sway, phase, caught}
+    bombs: [],             // {x, y, vy, phase, hit}
+    score: 0,
+    caught: 0,
+    missed: 0,
+    sparkles: [],          // {x, y, life, color}
+    flash: 0,              // red flash after a bomb hit
+    over: false,
+  };
+}
+
+/* spawn schedule: deterministic, driven by the frame counter */
+function spawnForFrame(s, f) {
+  const rng = s.spawnRng;
+  if (f % 18 === 0) {                       // a coin about every 0.6 s
+    s.coins.push({
+      x: 140 + rng() * (W - 280),
+      y: -40, vy: 6 + rng() * 3.5,
+      sway: 18 + rng() * 26, phase: rng() * 6.28,
+      spin: rng() * 6.28, caught: false,
+    });
+  }
+  if (f % 84 === 40) {                      // a bomb every ~2.8 s
+    s.bombs.push({
+      x: 140 + rng() * (W - 280),
+      y: -50, vy: 7 + rng() * 2.5,
+      phase: rng() * 6.28, hit: false,
+    });
+  }
+}
+
+/* the goblin's autopilot: chase the lowest coin, sidestep low bombs */
+function autopilot(s) {
+  let target = null, lowest = -1;
+  for (const c of s.coins) {
+    if (!c.caught && c.y > lowest) { lowest = c.y; target = c; }
+  }
+  let tx = target ? target.x : W / 2;
+  for (const b of s.bombs) {
+    if (!b.hit && b.y > 620 && Math.abs(b.x - s.goblinX) < 190) {
+      tx = b.x < s.goblinX ? s.goblinX + 260 : s.goblinX - 260;
+      break;
+    }
+  }
+  const dx = tx - s.goblinX;
+  const speed = 15;
+  if (Math.abs(dx) > 8) {
+    s.goblinX += Math.max(-speed, Math.min(speed, dx));
+    s.goblinDir = dx > 0 ? 1 : -1;
+    s.goblinLean = Math.max(-0.16, Math.min(0.16, dx * 0.004));
+  } else {
+    s.goblinLean *= 0.8;
+  }
+  s.goblinX = Math.max(90, Math.min(W - 90, s.goblinX));
+}
+
+/* one fixed step of the simulation */
+function step(s) {
+  const f = s.frame;
+  spawnForFrame(s, f);
+  if (s.auto) autopilot(s);
+  else {
+    const speed = 16;
+    if (s.keys.left)  { s.goblinX -= speed; s.goblinDir = -1; s.goblinLean = -0.14; }
+    if (s.keys.right) { s.goblinX += speed; s.goblinDir = 1;  s.goblinLean = 0.14; }
+    if (!s.keys.left && !s.keys.right) s.goblinLean *= 0.8;
+    s.goblinX = Math.max(90, Math.min(W - 90, s.goblinX));
+  }
+  for (const c of s.coins) {
+    if (c.caught) continue;
+    c.y += c.vy;
+    c.spin += 0.12;
+    c.x += Math.sin((f + c.phase * 10) / 22) * 0.7;
+    if (c.y > GOBLIN_Y - 120 && c.y < GOBLIN_Y + 10 && Math.abs(c.x - s.goblinX) < 78) {
+      c.caught = true; s.score += 10; s.caught++;
+      for (let i = 0; i < 10; i++) {
+        s.sparkles.push({ x: c.x, y: c.y - 30, vx: (Math.random() - 0.5) * 9, vy: -2 - Math.random() * 6, life: 22, color: "#ffd94a" });
+      }
+    } else if (c.y > H + 40) { c.caught = true; s.missed++; }
+  }
+  for (const b of s.bombs) {
+    if (b.hit) continue;
+    b.y += b.vy;
+    if (b.y > GOBLIN_Y - 110 && b.y < GOBLIN_Y + 10 && Math.abs(b.x - s.goblinX) < 72) {
+      b.hit = true; s.score = Math.max(0, s.score - 15); s.flash = 14;
+      for (let i = 0; i < 16; i++) {
+        s.sparkles.push({ x: b.x, y: b.y, vx: (Math.random() - 0.5) * 12, vy: -3 - Math.random() * 8, life: 26, color: "#ff5a3c" });
+      }
+    } else if (b.y > H + 40) { b.hit = true; }
+  }
+  for (const p of s.sparkles) { p.x += p.vx; p.y += p.vy; p.vy += 0.35; p.life--; }
+  s.sparkles = s.sparkles.filter(p => p.life > 0);
+  if (s.flash > 0) s.flash--;
+  s.frame++;
+  if (s.frame >= GAME_LEN) s.over = true;
+}
+
+/* simulate from the start up to frame N and draw that exact state */
+function renderFrame(n) {
+  const s = freshState();
+  s.auto = true;
+  s.spawnRng = mulberry32(20261201);
+  const target = Math.max(0, Math.min(n, GAME_LEN));
+  while (s.frame < target) step(s);
+  draw(s);
+  return s;
+}
+
+/* ---------------- drawing ---------------- */
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawSky(s) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0b1026");
+  g.addColorStop(0.55, "#1b2350");
+  g.addColorStop(0.85, "#3a2b63");
+  g.addColorStop(1, "#241a3d");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  for (const st of stars) {
+    const a = 0.35 + 0.65 * Math.abs(Math.sin(s.frame / 30 + st.tw));
+    ctx.globalAlpha = a;
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath(); ctx.arc(st.x, st.y, st.r, 0, 6.29); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // moon
+  ctx.fillStyle = "#f6ead0";
+  ctx.beginPath(); ctx.arc(1680, 150, 62, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "#e3d3ac";
+  ctx.beginPath(); ctx.arc(1658, 132, 12, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.arc(1698, 168, 9, 0, 6.29); ctx.fill();
+  // distant hills
+  ctx.fillStyle = "#1c2b4a";
+  ctx.beginPath();
+  ctx.moveTo(0, GROUND_Y);
+  ctx.quadraticCurveTo(480, 830, 960, GROUND_Y - 6);
+  ctx.quadraticCurveTo(1440, 800, W, GROUND_Y);
+  ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath(); ctx.fill();
+  // ground
+  const gg = ctx.createLinearGradient(0, GROUND_Y, 0, H);
+  gg.addColorStop(0, "#2e6b34");
+  gg.addColorStop(1, "#1d4a22");
+  ctx.fillStyle = gg;
+  ctx.fillRect(0, GROUND_Y, 0, 0);
+  ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+  ctx.fillStyle = "#357a3b";
+  ctx.fillRect(0, GROUND_Y, W, 10);
+  for (const b of bushes) {
+    ctx.fillStyle = "#265c2a";
+    ctx.beginPath(); ctx.arc(b.x, GROUND_Y + 66, b.r, 0, 6.29); ctx.fill();
+  }
+}
+
+function drawCoin(c, frame) {
+  const wobble = Math.abs(Math.cos(c.spin));
+  const x = c.x + Math.sin((frame + c.phase * 10) / 22) * 0;
+  ctx.save();
+  ctx.translate(c.x, c.y);
+  ctx.scale(0.35 + 0.65 * wobble, 1);
+  ctx.fillStyle = "#c8901a";
+  ctx.beginPath(); ctx.arc(0, 0, 34, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "#ffd94a";
+  ctx.beginPath(); ctx.arc(0, 0, 29, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "#fff3b0";
+  ctx.beginPath(); ctx.arc(-6, -7, 12, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "#b57e12";
+  ctx.font = "bold 34px DejaVu Sans, sans-serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText("$", 0, 2);
+  ctx.restore();
+}
+
+function drawBomb(b, frame) {
+  ctx.save();
+  ctx.translate(b.x, b.y);
+  ctx.fillStyle = "#22242e";
+  ctx.beginPath(); ctx.arc(0, 0, 30, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "#3a3d4d";
+  ctx.beginPath(); ctx.arc(-8, -9, 10, 0, 6.29); ctx.fill();
+  // fuse
+  ctx.strokeStyle = "#8a6d3b";
+  ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(0, -28); ctx.quadraticCurveTo(14, -44, 26, -38); ctx.stroke();
+  // spark
+  const flick = 6 + Math.sin(frame / 2 + b.phase) * 3;
+  ctx.fillStyle = "#ffb03a";
+  ctx.beginPath(); ctx.arc(28, -40, flick, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "#fff1a8";
+  ctx.beginPath(); ctx.arc(28, -40, flick * 0.45, 0, 6.29); ctx.fill();
+  // skull-ish eyes
+  ctx.fillStyle = "#ff5a3c";
+  ctx.beginPath(); ctx.arc(-10, -4, 4, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.arc(10, -4, 4, 0, 6.29); ctx.fill();
+  ctx.restore();
+}
+
+function drawGoblin(s) {
+  const x = s.goblinX, bob = Math.sin(s.frame / 6) * (Math.abs(s.goblinLean) > 0.05 ? 4 : 1.5);
+  ctx.save();
+  ctx.translate(x, GOBLIN_Y + bob);
+  ctx.rotate(s.goblinLean);
+  // shadow
+  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  ctx.beginPath(); ctx.ellipse(0, 8 - bob, 62, 12, 0, 0, 6.29); ctx.fill();
+  // feet
+  ctx.fillStyle = "#5b3a1e";
+  ctx.beginPath(); ctx.ellipse(-26, -6, 20, 10, 0, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(26, -6, 20, 10, 0, 0, 6.29); ctx.fill();
+  // body (tunic)
+  ctx.fillStyle = "#3f7d3a";
+  ctx.beginPath();
+  ctx.moveTo(-34, -58);
+  ctx.quadraticCurveTo(-52, -6, -40, 0);
+  ctx.lineTo(40, 0);
+  ctx.quadraticCurveTo(52, -6, 34, -58);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#8a6d3b"; // belt
+  ctx.fillRect(-40, -26, 80, 10);
+  ctx.fillStyle = "#ffd94a";
+  ctx.fillRect(-7, -27, 14, 12);
+  // arms reaching up
+  ctx.strokeStyle = "#58a34e";
+  ctx.lineWidth = 13;
+  ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(-30, -48); ctx.quadraticCurveTo(-58, -84, -44, -108); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(30, -48); ctx.quadraticCurveTo(58, -84, 44, -108); ctx.stroke();
+  ctx.fillStyle = "#58a34e";
+  ctx.beginPath(); ctx.arc(-44, -110, 10, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.arc(44, -110, 10, 0, 6.29); ctx.fill();
+  // head
+  ctx.fillStyle = "#69b25e";
+  ctx.beginPath(); ctx.arc(0, -92, 42, 0, 6.29); ctx.fill();
+  // ears
+  ctx.fillStyle = "#58a34e";
+  ctx.beginPath(); ctx.moveTo(-36, -100); ctx.lineTo(-84, -128); ctx.lineTo(-40, -76); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(36, -100); ctx.lineTo(84, -128); ctx.lineTo(40, -76); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#8fd07f";
+  ctx.beginPath(); ctx.moveTo(-40, -98); ctx.lineTo(-66, -116); ctx.lineTo(-42, -80); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(40, -98); ctx.lineTo(66, -116); ctx.lineTo(42, -80); ctx.closePath(); ctx.fill();
+  // eyes
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(-15, -98, 9, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.arc(15, -98, 9, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "#1a1a1a";
+  const look = s.goblinDir * 3;
+  ctx.beginPath(); ctx.arc(-15 + look, -98, 4.5, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.arc(15 + look, -98, 4.5, 0, 6.29); ctx.fill();
+  // grin
+  ctx.strokeStyle = "#1e3d1a";
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, -76, 14, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+  // little cap
+  ctx.fillStyle = "#b03a2e";
+  ctx.beginPath(); ctx.moveTo(-40, -118); ctx.quadraticCurveTo(0, -158, 40, -118); ctx.quadraticCurveTo(0, -132, -40, -118); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function drawHUD(s) {
+  const tLeft = Math.max(0, 30 - s.frame / FPS);
+  ctx.textBaseline = "middle";
+  // score pill
+  ctx.fillStyle = "rgba(8, 10, 26, 0.55)";
+  roundRect(36, 28, 430, 96, 20); ctx.fill();
+  ctx.fillStyle = "#ffd94a";
+  ctx.font = "bold 44px DejaVu Sans, sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("SCORE  " + s.score, 62, 78);
+  // timer pill
+  ctx.fillStyle = "rgba(8, 10, 26, 0.55)";
+  roundRect(W - 466, 28, 430, 96, 20); ctx.fill();
+  ctx.fillStyle = tLeft <= 5 ? "#ff5a3c" : "#ffffff";
+  ctx.font = "bold 44px DejaVu Sans, sans-serif";
+  ctx.textAlign = "right";
+  ctx.fillText("TIME  " + tLeft.toFixed(1) + "s", W - 62, 78);
+  // timer bar
+  ctx.fillStyle = "rgba(255,255,255,0.25)";
+  roundRect(36, 140, W - 72, 14, 7); ctx.fill();
+  ctx.fillStyle = tLeft <= 5 ? "#ff5a3c" : "#ffd94a";
+  const bw = (W - 72) * (tLeft / 30);
+  if (bw > 0) { roundRect(36, 140, bw, 14, 7); ctx.fill(); }
+  // controls hint
+  ctx.fillStyle = "rgba(255,255,255,0.75)";
+  ctx.font = "28px DejaVu Sans, sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("◀  ▶  move  •  catch coins, dodge bombs", W / 2, H - 22);
+  // caught counter (centred under the timer bar: the make.fun badge
+  // covers the top-left corner of the video, so it cannot live there)
+  ctx.fillStyle = "rgba(255,255,255,0.75)";
+  ctx.font = "28px DejaVu Sans, sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("🪙 " + s.caught + " caught", W / 2, 190);
+}
+
+function draw(s) {
+  drawSky(s);
+  for (const c of s.coins) if (!c.caught && c.y > -60 && c.y < H + 40) drawCoin(c, s.frame);
+  for (const b of s.bombs) if (!b.hit && b.y > -60 && b.y < H + 40) drawBomb(b, s.frame);
+  drawGoblin(s);
+  for (const p of s.sparkles) {
+    ctx.globalAlpha = Math.max(0, p.life / 22);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 5, 0, 6.29); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  drawHUD(s);
+  if (s.flash > 0) {
+    ctx.fillStyle = "rgba(255,40,20," + (s.flash / 14 * 0.28) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+  if (s.over) {
+    ctx.fillStyle = "rgba(8, 10, 26, 0.72)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#ffd94a";
+    ctx.font = "bold 120px DejaVu Sans, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("TIME'S UP!", W / 2, H / 2 - 90);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 72px DejaVu Sans, sans-serif";
+    ctx.fillText("SCORE  " + s.score, W / 2, H / 2 + 30);
+    ctx.font = "40px DejaVu Sans, sans-serif";
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.fillText(s.caught + " coins caught  •  press R to play again", W / 2, H / 2 + 120);
+  }
+}
+
+/* ---------------- live play ---------------- */
+const live = freshState();
+live.auto = false;
+live.spawnRng = mulberry32(20261201);
+let rafId = null;
+
+function loop() {
+  if (live.over) { draw(live); return; }
+  step(live);
+  draw(live);
+  rafId = requestAnimationFrame(loop);
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft") { live.keys.left = true; e.preventDefault(); }
+  if (e.key === "ArrowRight") { live.keys.right = true; e.preventDefault(); }
+  if ((e.key === "r" || e.key === "R") && live.over) {
+    const fresh = freshState();
+    fresh.auto = false; fresh.spawnRng = mulberry32(20261201);
+    Object.assign(live, fresh);
+    loop();
+  }
+});
+window.addEventListener("keyup", (e) => {
+  if (e.key === "ArrowLeft") live.keys.left = false;
+  if (e.key === "ArrowRight") live.keys.right = false;
+});
+
+/* deterministic frame mode (used for the video): ?frame=N */
+window.__renderFrame = renderFrame;
+const params = new URLSearchParams(location.search);
+if (params.has("frame")) {
+  const n = parseInt(params.get("frame"), 10) || 0;
+  renderFrame(n);
+  document.title = "Goblin Coin Catch — frame " + n;
+} else {
+  draw(live);
+  rafId = requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
